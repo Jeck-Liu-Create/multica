@@ -613,6 +613,43 @@ func parseSkillsShParts(raw string) (owner, repo, skillName string, err error) {
 	return parts[0], parts[1], parts[2], nil
 }
 
+// searchNestedSkillDir searches for a skill inside nested category directories
+// under the skills/ folder via the GitHub Contents API.
+// Many repos organize skills as skills/{category}-skills/{name}/SKILL.md.
+func searchNestedSkillDir(httpClient *http.Client, owner, repo, skillName string) (dir string, body []byte, found bool) {
+	apiBase := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents/skills",
+		url.PathEscape(owner), url.PathEscape(repo))
+
+	resp, err := httpClient.Get(apiBase)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return "", nil, false
+	}
+	defer resp.Body.Close()
+
+	var categories []githubContentEntry
+	if err := json.NewDecoder(resp.Body).Decode(&categories); err != nil {
+		return "", nil, false
+	}
+
+	// For each subdirectory under skills/, try {subdir}/{skillName}/SKILL.md
+	for _, cat := range categories {
+		if cat.Type != "dir" {
+			continue
+		}
+		candidate := "skills/" + cat.Name + "/" + skillName
+		rawPrefix := fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/main",
+			url.PathEscape(owner), url.PathEscape(repo))
+		fileBody, err := fetchRawFile(httpClient, rawPrefix+"/"+candidate+"/SKILL.md")
+		if err == nil {
+			return candidate, fileBody, true
+		}
+	}
+	return "", nil, false
+}
+
 func fetchFromSkillsSh(httpClient *http.Client, rawURL string) (*importedSkill, error) {
 	owner, repo, skillName, err := parseSkillsShParts(rawURL)
 	if err != nil {
@@ -642,6 +679,17 @@ func fetchFromSkillsSh(httpClient *http.Client, rawURL string) (*importedSkill, 
 			break
 		}
 	}
+
+	// Fallback: search nested category directories under skills/ via GitHub API.
+	// Many repos organize skills as skills/{category}-skills/{name}/SKILL.md.
+	if skillMdBody == nil {
+		dir, body, ok := searchNestedSkillDir(httpClient, owner, repo, skillName)
+		if ok {
+			skillMdBody = body
+			skillDir = dir
+		}
+	}
+
 	if skillMdBody == nil {
 		return nil, fmt.Errorf("SKILL.md not found in repository %s/%s for skill %s", owner, repo, skillName)
 	}
